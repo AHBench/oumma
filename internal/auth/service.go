@@ -663,7 +663,10 @@ func (s *Service) adminGet(ctx context.Context, path, token string) (*http.Respo
 	return s.http.Do(req)
 }
 
-// ConfirmEmail sets emailVerified=true on the given user.
+// ConfirmEmail sets emailVerified=true on the given user and clears the
+// VERIFY_EMAIL required action Keycloak auto-assigns to users with an
+// unverified email. Without the second step the account stays "not fully
+// set up" and sign-in keeps failing after activation.
 func (s *Service) ConfirmEmail(ctx context.Context, userID string) error {
 	token, err := s.adminToken(ctx)
 	if err != nil {
@@ -678,6 +681,60 @@ func (s *Service) ConfirmEmail(ctx context.Context, userID string) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("keycloak returned %d for email confirmation", resp.StatusCode)
+	}
+	if err := s.clearRequiredAction(ctx, userID, token, "VERIFY_EMAIL"); err != nil {
+		return fmt.Errorf("email confirmed but required-action cleanup failed: %w", err)
+	}
+	return nil
+}
+
+// filterRequiredAction removes action from the list and reports whether it
+// was present. Other queued actions are preserved in order.
+func filterRequiredAction(actions []string, action string) ([]string, bool) {
+	kept := make([]string, 0, len(actions))
+	found := false
+	for _, a := range actions {
+		if a == action {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, found
+}
+
+// clearRequiredAction removes action from the user's requiredActions list
+// (a no-op when the user has no required actions). Other queued actions
+// are preserved.
+func (s *Service) clearRequiredAction(ctx context.Context, userID, token, action string) error {
+	userURL := "/admin/realms/" + s.realm + "/users/" + url.PathEscape(userID)
+	resp, err := s.adminGet(ctx, userURL, token)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("keycloak returned %d for user read", resp.StatusCode)
+	}
+	var user struct {
+		RequiredActions []string `json:"requiredActions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
+		return fmt.Errorf("decoding user: %w", err)
+	}
+	kept, found := filterRequiredAction(user.RequiredActions, action)
+	if !found {
+		return nil
+	}
+	body, _ := json.Marshal(map[string]any{"requiredActions": kept})
+	s.log.Info("clearing required action", "user_id", userID, "action", action)
+	put, err := s.adminRequest(ctx, http.MethodPut, userURL, token, body)
+	if err != nil {
+		return err
+	}
+	defer put.Body.Close()
+	if put.StatusCode != http.StatusOK && put.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("keycloak returned %d for required-action update", put.StatusCode)
 	}
 	return nil
 }
